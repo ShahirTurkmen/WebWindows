@@ -9,3 +9,7 @@ node_modules/
 /tests/programs/bench/bench.exe
 /tests/programs/bench/bench.native
 platform.info
+
+# Local Node.js binaries and packed static output
+/work/
+/out/

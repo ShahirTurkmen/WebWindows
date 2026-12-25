@@ -452,6 +452,25 @@ pub fn translate_discovered(
     }
     report.jump_tables = d.jump_tables.len();
     report.x86_instructions = d.insts.len();
+    if cfg.mode() == Mode::X64 && tried.is_empty() && !cfg.builtins && !cfg.native_heap {
+        let mut entries: Vec<u64> = d.functions.iter().copied().filter(|e| d.insts.contains_key(e)).collect();
+        entries.sort_unstable();
+        report.functions = entries.len();
+        let meta_json = serde_json::to_string(&Meta {
+            abi_version: abi::ABI_VERSION, guest_limit: cfg.codegen.guest_limit, image: meta, report: &report,
+        })?;
+        let gen = ModuleGen::new_streaming(&cfg.codegen, &entries, cfg.codegen.mem64).with_names(names).with_code(src);
+        let wasm = gen.build_streaming(&entries, |entry| {
+            let lifted = lift_function(src, d, entry, &cfg.lift);
+            let mut f = lifted.func;
+            opt::lower_flags(&mut f); opt::optimize(&mut f, cfg.opt_level);
+            
+            f
+        }, &meta_json);
+        report.wasm_bytes = wasm.len();
+        return Ok(Translation { wasm, entries, report, ir: vec![] });
+    }
+
     let mut funcs: Vec<Function> = vec![];
     let mut done: BTreeSet<u64> = BTreeSet::new();
     loop {
@@ -849,7 +868,7 @@ pub fn translate_snippet(code: &[u8], base: u64, cfg: &Config) -> (Function, Vec
     d.explore(&src);
     let lifted = lift_function(&src, &d, base, &cfg.lift);
     let mut f = lifted.func;
-    opt::optimize(&mut f, cfg.opt_level);
+    opt::lower_flags(&mut f); opt::optimize(&mut f, cfg.opt_level);
     (f, lifted.unsupported)
 }
 

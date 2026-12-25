@@ -491,7 +491,7 @@ export class WineHost {
     // for hosts that cache translations by file.
     const wasm = this.translate(dosPath, bytes, { base, rebased, original });
     const name = dosPath.split('\\').pop();
-    const rec = wasm instanceof WebAssembly.Module ? this.m.loadCompiledSync(wasm, name) : this.m.loadModuleSync(wasm, name);
+    const rec = wasm?.meta?.image ? wasm : wasm instanceof WebAssembly.Module ? this.m.loadCompiledSync(wasm, name) : this.m.loadModuleSync(wasm, name);
     mapImage(this.m, bytes, rec.meta.image);
     this.images.set(base, { path: dosPath, info, size: info.sizeOfImage });
     this.log(`mapped ${dosPath} at ${hex(base)} (${rec.count} functions)`);
@@ -943,7 +943,7 @@ export class WineHost {
       impl: (this.x64 && SYSCALLS64[name]) || SYSCALLS[name],
       unixImpl: this.unix?.syscalls.get(name),
       // The scheduler's system calls serve i386 only so far.
-      threadImpl: this.unix && !this.x64 ? THREAD_SYSCALLS[name] : undefined,
+      threadImpl: this.unix ? THREAD_SYSCALLS[name] : undefined,
       win32uWait: id >= 0x1000 && this.unix ? WIN32U_WAITS[this.unix.win32uNames.get(id)] : undefined,
       calls: 0,
     };
@@ -1053,7 +1053,7 @@ export class WineHost {
     const rsp = m.sp(cpu);
     const ret = m.ptr(rsp);
     const e = this.syscallEntries[id] ?? this.syscallEntry(id);
-    const { name, impl, unixImpl } = e;
+    const { name, impl, unixImpl, threadImpl } = e;
     e.calls++;
     const R = [10, EDX, 8, 9];
     const raw = (i) => (i < 4 ? m.reg64(cpu, R[i]) : this.u64(rsp + 0x30 + (i - 4) * 8));
@@ -1062,6 +1062,10 @@ export class WineHost {
     // argument's garbage upper half. The most any call takes is 17
     // (NtUserCreateWindowEx, whose last is `ansi`); the module has room for 32.
     const slots = () => Array.from({ length: 20 }, (_, i) => raw(i));
+    this.sys = { name, ret, esp: rsp + 8, espAfter: rsp + 8 };
+    const t = this.threads.current;
+    const outer = t.inCall;
+    t.inCall = true;
     let status;
     if (id >= 0x1000 && this.unix) {
       // win32u: a 64-bit result (handles, LRESULTs).
@@ -1069,8 +1073,11 @@ export class WineHost {
       m.setReg64(cpu, EAX, r);
       m.setSp(cpu, rsp + 8);
       return ret;
+    } else if (threadImpl) {
+      status = threadImpl.call(this, a, cpu, rsp + 0x30);
     } else if (unixImpl && this.routeToUnix(name, a)) {
-      status = unixImpl(slots());
+      t.nest++; try { status = unixImpl(slots()); } finally { t.nest--; }
+      if (SIGNALLING.has(name) && !status) this.threads.signalled();
     } else if (!impl) {
       if (!this.unimplemented.has(name)) this.fixme(`${name} not implemented`);
       this.unimplemented.set(name, (this.unimplemented.get(name) ?? 0) + 1);
@@ -1078,13 +1085,17 @@ export class WineHost {
     } else {
       status = impl.call(this, a, cpu, rsp + 0x30);
     }
-    if (status && typeof status === 'object' && status.jump !== undefined) {
-      if (this.trace) this.log(`${name} -> jump ${hex(status.jump)}`);
-      return status.jump;
+    if (status && typeof status === 'object') {
+      t.inCall = outer;
+      if (status.jump !== undefined) { if (this.trace) this.log(`${name} -> jump ${hex(status.jump)}`); return status.jump; }
+      if (status.yield) { if (this.trace) this.log(`${name}: thread ${hex(t.tid)} blocks`); return this.threads.yieldAddr; }
+      status = status.status;
     }
+    t.inCall = outer;
     if (this.trace) this.log(`${name}(${[0, 1, 2, 3].map((i) => hex(a(i))).join(', ')}) = ${hex(status >>> 0)}`);
     m.setReg(cpu, EAX, status >>> 0);
     m.setSp(cpu, rsp + 8);
+    if (this.threads.canYield() && this.threads.shouldPreempt()) { this.threads.yieldAt(ret); return this.threads.yieldAddr; }
     return ret;
   }
 

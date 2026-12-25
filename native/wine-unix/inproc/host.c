@@ -340,7 +340,7 @@ NTSTATUS ntdll_get_unix_file_name( const WCHAR *dos, char **unix_name, UINT disp
  * the wasm-workers libc that shared memory selects leaves this to the
  * threading runtime, which is not linked. Code that asks (dlerror's buffer)
  * gets one zeroed thread block. */
-uintptr_t __get_tp( void )
+__attribute__((weak)) uintptr_t __get_tp( void )
 {
     static uint64_t thread_block[64];
     return (uintptr_t)thread_block;

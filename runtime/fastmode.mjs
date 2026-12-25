@@ -86,7 +86,7 @@ export class FastTranslator {
  * (`memTraps`: with bounds traps for memory checks, see `wwt translate
  * --mem-traps`).
  */
-export function enableFastMode(machine, translator, { window = 0x40000, log, memTraps = false } = {}) {
+export function enableFastMode(machine, translator, { window = 0x4000, log, memTraps = false } = {}) {
   // Translations by address and content: code that patches itself (Quake's
   // software renderers rewrite immediates every frame) misses again after
   // each patch, mostly with bytes it had before, and gets the module that

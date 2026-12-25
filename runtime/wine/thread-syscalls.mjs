@@ -166,7 +166,7 @@ export const THREAD_SYSCALLS = {
   },
   NtWaitForMultipleObjects(a) {
     const [count, handles, type, alertable, timeout] = [a(0), a(1), a(2), a(3), a(4)];
-    for (let i = 0; i < count; i++) if (this.isHostHandle(this.u32(handles + i * 4))) return STATUS_SUCCESS;
+    for (let i = 0; i < count; i++) if (this.isHostHandle(this.ptr(handles + i * this.ps))) return STATUS_SUCCESS;
     const check = poll(this, 'NtWaitForMultipleObjects', [count, handles, type, alertable, zeroTimeout(this)]);
     return this.threads.block('NtWaitForMultipleObjects', this.sys.ret, this.sys.esp, check, timeoutDeadline(this, timeout));
   },
@@ -203,7 +203,7 @@ export const THREAD_SYSCALLS = {
   },
   NtAlertMultipleThreadByThreadId(a) {
     // RtlWakeAddressAll: thread ids at a(0), a(1) of them.
-    for (let i = 0; i < a(1); i++) this.threads.alert(this.u32(a(0) + i * 4));
+    for (let i = 0; i < a(1); i++) this.threads.alert(this.u32(a(0) + i * this.ps));
     return STATUS_SUCCESS;
   },
   // Completion ports: thread pool workers wait here.
@@ -235,7 +235,7 @@ export const THREAD_SYSCALLS = {
     t.tid = this.u32(s + 4);
     t.suspend = flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED ? 1 : 0;
     this.threads.add(t);
-    this.w32(phandle, this.u32(s));
+    this.wptr(phandle, this.u32(s));
     if (attrList) {
       // PS_ATTRIBUTE_LIST: total length, then {attribute, size, value, return length} entries.
       const end = attrList + this.u32(attrList);

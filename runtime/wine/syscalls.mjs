@@ -226,10 +226,66 @@ export const SYSCALLS = {
     let base = this.ptr(pbase);
     let size = this.ptr(psize);
     if (!size) return STATUS.INVALID_PARAMETER;
+    if (!base && !(type & MEM_COMMIT) && size > 0x1000_0000) size = 0x1000_0000;
     void proc;
-    if (type & MEM_RESERVE || !base) {
+    if (type & 0x4000 && base) { // MEM_REPLACE_PLACEHOLDER
+      size = Math.ceil(size / 0x1000) * 0x1000;
+      let r = this.vm.regionAt(base);
+      if (!r || base < r.base || base + size > r.base + r.size) return STATUS.CONFLICTING_ADDRESSES;
+      if (r.base !== base || r.size !== size) { this.vm.split(base, size); r = this.vm.regionAt(base); }
+      r.allocProt = prot;
+    } else if (type & MEM_RESERVE || !base) {
       const want = base ? alignDown(base, 0x10000) : 0;
       const got = this.vm.reserve(want, size + (base ? base - want : 0), { prot, topDown: !!(type & MEM_TOP_DOWN) });
+      if (!got) return base ? STATUS.CONFLICTING_ADDRESSES : STATUS.NO_MEMORY;
+      if (!base) base = got;
+      else size += base - want, (base = want);
+    }
+    if (type & MEM_COMMIT) {
+      const start = alignDown(base, 0x1000);
+      const end = Math.ceil((base + size) / 0x1000) * 0x1000;
+      if (!this.vm.commit(start, end - start, prot)) return STATUS.CONFLICTING_ADDRESSES;
+      base = start;
+      size = end - start;
+    } else {
+      size = Math.ceil(size / 0x1000) * 0x1000;
+    }
+    this.wptr(pbase, base);
+    this.wptr(psize, size);
+    return STATUS.SUCCESS;
+  },
+  NtAllocateVirtualMemoryEx(a) {
+    const [proc, pbase, psize, type, prot, extParams, extCount] = [a(0), a(1), a(2), a(3), a(4), a(5), a(6)];
+    let base = this.ptr(pbase);
+    let size = this.ptr(psize);
+    if (!size) return STATUS.INVALID_PARAMETER;
+    void proc;
+    let align = 0x10000, lo = this.vm.lo, hi = this.vm.hi;
+    if (extParams && extCount) {
+      const stride = this.ps * 2;
+      for (let i = 0; i < extCount; i++) {
+        const ep = extParams + i * stride;
+        const kind = Number(this.ptr(ep)) & 0xff;
+        const ptr = this.ptr(ep + this.ps);
+        if (kind === 1 && ptr) { // MemExtendedParameterAddressRequirements
+          const rLo = this.ptr(ptr);
+          const rHi = this.ptr(ptr + this.ps);
+          const rAlign = this.ptr(ptr + this.ps * 2);
+          if (rLo && rLo > lo) lo = rLo;
+          if (rHi && rHi < hi) hi = rHi;
+          if (rAlign && rAlign > align) align = rAlign;
+        }
+      }
+    }
+    if (type & 0x4000 && base) { // MEM_REPLACE_PLACEHOLDER
+      size = Math.ceil(size / 0x1000) * 0x1000;
+      let r = this.vm.regionAt(base);
+      if (!r || base < r.base || base + size > r.base + r.size) return STATUS.CONFLICTING_ADDRESSES;
+      if (r.base !== base || r.size !== size) { this.vm.split(base, size); r = this.vm.regionAt(base); }
+      r.allocProt = prot;
+    } else if (type & MEM_RESERVE || !base) {
+      const want = base ? alignDown(base, align) : 0;
+      const got = this.vm.reserve(want, size + (base ? base - want : 0), { prot, topDown: !!(type & MEM_TOP_DOWN), align, lo, hi });
       if (!got) return base ? STATUS.CONFLICTING_ADDRESSES : STATUS.NO_MEMORY;
       if (!base) base = got;
       else size += base - want, (base = want);
@@ -266,8 +322,18 @@ export const SYSCALLS = {
       return STATUS.INVALID_PARAMETER;
     }
     if (!size && base !== r.base) return STATUS.FREE_VM_NOT_AT_BASE;
+    if (type === (MEM_RELEASE | 1)) { // MEM_COALESCE_PLACEHOLDERS
+      if (!size || !this.vm.merge(base, size)) return STATUS.INVALID_PARAMETER;
+      this.wptr(pbase, base);
+      this.wptr(psize, size);
+      return STATUS.SUCCESS;
+    }
     if (r.base + r.size - base < size) return STATUS.UNABLE_TO_FREE_VM;
-    if (type === MEM_RELEASE) {
+    if (type === (MEM_RELEASE | 2)) { // MEM_PRESERVE_PLACEHOLDER (SplitPlaceholder)
+   if (!size || !this.vm.split(base, size)) return STATUS.INVALID_PARAMETER;
+ } else if (type === (MEM_RELEASE | 1)) { // MEM_COALESCE_PLACEHOLDERS
+   if (!size || !this.vm.merge(base, size)) return STATUS.INVALID_PARAMETER;
+ } else if (type === MEM_RELEASE) {
       if (base === r.base && (!size || size === r.size)) {
         this.vm.release(r.base);
         size = r.size;
@@ -441,6 +507,7 @@ export const SYSCALLS = {
     const ret = (n) => (pret && this.w32(pret, n), STATUS.SUCCESS);
     if (!handle) return STATUS.INVALID_HANDLE;
     switch (cls) {
+      case 0x17: { if (!buf || !len) return STATUS.INVALID_PARAMETER; const tmp = new Uint8Array(len); crypto.getRandomValues(tmp); this.m.u8.set(tmp, buf); return ret(len); }
       case 0: { // ProcessBasicInformation
         const B = this.L.PROCESS_BASIC_INFORMATION;
         if (len < B.__size) return STATUS.INFO_LENGTH_MISMATCH;
@@ -507,6 +574,7 @@ export const SYSCALLS = {
   NtSetInformationProcess(a) {
     const [, cls, info, len] = [a(0), a(1), a(2), a(3)];
     switch (cls) {
+      case 0x17: { if (!buf || !len) return STATUS.INVALID_PARAMETER; const tmp = new Uint8Array(len); crypto.getRandomValues(tmp); this.m.u8.set(tmp, buf); return ret(len); }
       case 0x29: {
         // ProcessThreadStackAllocation: reserves a stack for
         // RtlCreateUserStack (fibers, and threads ntdll creates itself).
@@ -533,6 +601,7 @@ export const SYSCALLS = {
     const [cls, buf, len, pret] = [a(0), a(1), a(2), a(3)];
     const ret = (n) => (pret && this.w32(pret, n), STATUS.SUCCESS);
     switch (cls) {
+      case 0x17: { if (!buf || !len) return STATUS.INVALID_PARAMETER; const tmp = new Uint8Array(len); crypto.getRandomValues(tmp); this.m.u8.set(tmp, buf); return ret(len); }
       case 0: // SystemBasicInformation
       case 0x3e: { // SystemEmulationBasicInformation
         const B = this.L.SYSTEM_BASIC_INFORMATION;
@@ -727,6 +796,7 @@ export const SYSCALLS = {
     const size = f.dir || f.std ? 0 : fileBytes(this, f).length;
     const done = (n) => (iosb(this, piosb, 0, n), STATUS.SUCCESS);
     switch (cls) {
+      case 0x17: { if (!buf || !len) return STATUS.INVALID_PARAMETER; const tmp = new Uint8Array(len); crypto.getRandomValues(tmp); this.m.u8.set(tmp, buf); return ret(len); }
       case 4: // FileBasicInformation
         writeTimes(this, buf, f.path);
         this.w32(buf + 32, f.dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_ARCHIVE);
@@ -792,6 +862,7 @@ export const SYSCALLS = {
     const f = this.object(h);
     if (!f) return STATUS.INVALID_HANDLE;
     switch (cls) {
+      case 0x17: { if (!buf || !len) return STATUS.INVALID_PARAMETER; const tmp = new Uint8Array(len); crypto.getRandomValues(tmp); this.m.u8.set(tmp, buf); return ret(len); }
       case 14: // FilePositionInformation
         f.pos = Number(this.u64(buf));
         break;

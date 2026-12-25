@@ -33,7 +33,7 @@ export class VirtualMemory {
     this.m = machine;
     this.lo = lo;
     this.hi = hi;
-    const pages = Math.ceil(hi / PAGE);
+    const pages = Math.ceil(0x4_0000_0000 / PAGE);
     // Per page: protection (0 = not committed) and the region it belongs to.
     this.prot = new Uint16Array(pages);
     this.region = new Int32Array(pages).fill(-1);
@@ -74,13 +74,15 @@ export class VirtualMemory {
   }
 
   /** Reserves a region (at `base` when non-zero). Returns its base or 0. */
-  reserve(base, size, { type = MEM_PRIVATE, prot = PAGE_READWRITE, topDown = false, name = '' } = {}) {
+  reserve(base, size, { type = MEM_PRIVATE, prot = PAGE_READWRITE, topDown = false, align = GRAN, lo = this.lo, hi = this.hi, name = '' } = {}) {
     size = Math.ceil(size / PAGE) * PAGE;
     if (base) {
       base = Math.floor(base / PAGE) * PAGE;
-      if (base < this.lo || base + size > this.hi || !this.isFree(base, size)) return 0;
+      const maxHi = this.extraHi ?? this.hi;
+      if (base < this.lo || base + size > maxHi || !this.isFree(base, size)) return 0;
     } else {
-      base = this.findFree(size, { topDown });
+      base = this.findFree(size, { topDown, align, lo, hi });
+      
       if (!base) return 0;
     }
     const id = this.regions.length;
@@ -96,6 +98,7 @@ export class VirtualMemory {
     for (let p = p0; p < p1; p++) {
       if (this.region[p] < 0) return false;
     }
+    this.m.ensureBytes?.(p1 * PAGE);
     // Zero each run of pages not yet committed with one fill.
     for (let p = p0; p < p1; ) {
       if (this.prot[p]) {
@@ -129,6 +132,30 @@ export class VirtualMemory {
     }
     r.released = true;
     this.onProtect?.(this.pageOf(r.base), this.pageOf(r.base + r.size));
+    return true;
+  }
+
+  split(addr, size) {
+    const r = this.regionAt(addr);
+    if (!r || addr < r.base || addr + size > r.base + r.size) return false;
+    const parts = [];
+    if (addr > r.base) parts.push({ base: r.base, size: addr - r.base, type: r.type, allocProt: r.allocProt, name: r.name });
+    parts.push({ base: addr, size, type: r.type, allocProt: r.allocProt, name: r.name });
+    if (addr + size < r.base + r.size) parts.push({ base: addr + size, size: r.base + r.size - (addr + size), type: r.type, allocProt: r.allocProt, name: r.name });
+    for (const part of parts) {
+      const id = this.regions.length;
+      this.regions.push(part);
+      for (let p = this.pageOf(part.base); p < this.pageOf(part.base + part.size); p++) this.region[p] = id;
+    }
+    return true;
+  }
+
+  merge(addr, size) {
+    const r = this.regionAt(addr);
+    if (!r || addr + size > this.hi) return false;
+    const id = this.regions.length;
+    this.regions.push({ base: addr, size, type: r.type, allocProt: r.allocProt, name: r.name });
+    for (let p = this.pageOf(addr); p < this.pageOf(addr + size); p++) this.region[p] = id;
     return true;
   }
 

@@ -402,6 +402,26 @@ export class Machine {
     return this.instantiateModule(module, name, opts, (m, imports) => WebAssembly.instantiate(m, imports));
   }
 
+  /** Stream-compiles and links an array of split .wasm chunks one at a time. */
+  async loadChunked(baseUrl, chunks, opts = {}) {
+    const resolvedExports = Object.create(null);
+    let firstRec = null;
+    for (let i = 0; i < chunks.length; i++) {
+      const c = chunks[i];
+      const mod = await WebAssembly.compileStreaming(fetch(new URL(c.file, baseUrl)));
+      const chunkEnv = Object.create(null);
+      for (const name of c.imports ?? []) {
+        chunkEnv[name] = (...args) => resolvedExports[name](...args);
+      }
+      const rec = await this.instantiateModule(mod, c.file, { ...opts, keepExisting: true, extraImports: { chunk: chunkEnv } }, (m, imports) => WebAssembly.instantiate(m, imports));
+      for (const name of c.exports ?? []) {
+        resolvedExports[name] = rec.instance.exports[name];
+      }
+      if (i === 0) firstRec = rec;
+    }
+    return firstRec;
+  }
+
   /** Synchronous variant, for run-time translation inside a miss. */
   loadModuleSync(bytes, name = 'module', opts = {}) {
     const module = new WebAssembly.Module(bytes);
@@ -490,7 +510,7 @@ export class Machine {
       this.log(`loaded ${name}: ${addrs.length} functions at table ${base}`);
       return rec;
     };
-    const r = instantiate(module, { env });
+    const r = instantiate(module, { env, ...(opts.extraImports ?? {}) });
     return r instanceof Promise ? r.then((x) => finish(x.instance ?? x)) : finish(r);
   }
 

@@ -542,6 +542,134 @@ impl<'a> ModuleGen<'a> {
         module.finish()
     }
 
+
+    pub fn new_streaming(cfg: &'a CodegenConfig, entries: &[u64], code64: bool) -> ModuleGen<'a> {
+        let func_index = entries.iter().enumerate().map(|(i, &e)| (e, i as u32)).collect();
+        let helpers = vec![
+            Helper::Eflags, Helper::EvalCond, Helper::F64ToF80Lo, Helper::F64ToF80Hi,
+            Helper::F80ToF64, Helper::Eflags64, Helper::EvalCond64, Helper::DivU128, Helper::Tsc,
+        ];
+        ModuleGen { cfg, func_index, code64, helpers, helper_types: vec![], natives: vec![], names: HashMap::new(), code: None }
+    }
+
+    pub fn build_streaming<F>(mut self, entries_list: &[u64], mut lift_one: F, meta_json: &str) -> Vec<u8>
+    where F: FnMut(u64) -> Function {
+        let mut module = Module::new();
+        let (at, ct) = (self.addr_type(), self.code_type());
+        let mut types = TypeSection::new();
+        types.ty().function([at], [ct]);
+        types.ty().function([at, ValType::I32, ct, ct], [ct]);
+        types.ty().function([ValType::I32, ValType::F64, ValType::F64], [ValType::F64]);
+        types.ty().function([ValType::F64], [ValType::F64]);
+        types.ty().function([at, ct], [ValType::I32]);
+        let mut helper_type_idx = vec![];
+        for h in &self.helpers {
+            let (params, ret) = h.signature();
+            let key = (params.to_vec(), ret);
+            let idx = self.helper_types.iter().position(|k| *k == key).unwrap_or_else(|| {
+                self.helper_types.push(key);
+                types.ty().function(params.iter().map(|&t| val_type(t)), [val_type(ret)]);
+                self.helper_types.len() - 1
+            });
+            helper_type_idx.push(T_FIRST_HELPER + idx as u32);
+        }
+        module.section(&types);
+
+        let mut imp = ImportSection::new();
+        imp.import(imports::MODULE, imports::FAULT, EntityType::Function(T_FAULT));
+        imp.import(imports::MODULE, imports::MATH, EntityType::Function(T_MATH));
+        imp.import(imports::MODULE, imports::SIN, EntityType::Function(T_F64_F64));
+        imp.import(imports::MODULE, imports::COS, EntityType::Function(T_F64_F64));
+        imp.import(imports::MODULE, imports::PREEMPT, EntityType::Function(T_PREEMPT));
+        imp.import(imports::MODULE, imports::MEMORY, MemoryType {
+            minimum: 1, maximum: Some(if self.cfg.mem64 { MAX_PAGES_64 } else { 65536 }),
+            memory64: self.cfg.mem64, shared: true, page_size_log2: None,
+        });
+        imp.import(imports::MODULE, imports::TABLE, TableType {
+            element_type: RefType::FUNCREF, minimum: 1, maximum: None, table64: false, shared: false,
+        });
+        let mut globals = vec![imports::TABLE_BASE, imports::LOOKUP_L1, imports::GUEST_LIMIT, imports::STORE_MAP, imports::ZERO_L2, imports::TICK];
+        if self.code64 { globals.push(imports::CODE_PAGES); }
+        for name in globals {
+            imp.import(imports::MODULE, name, GlobalType {
+                val_type: if name == imports::TABLE_BASE { ValType::I32 } else { at }, mutable: false, shared: false,
+            });
+        }
+        module.section(&imp);
+
+        let mut fsec = FunctionSection::new();
+        for &t in &helper_type_idx { fsec.function(t); }
+        for _ in entries_list { fsec.function(T_FN); }
+        module.section(&fsec);
+
+        let idxs: Vec<u32> = (0..entries_list.len() as u32).map(|i| self.translated_func_index(i)).collect();
+        let mut elems = ElementSection::new();
+        if !idxs.is_empty() {
+            elems.active(Some(0), &ConstExpr::global_get(G_TABLE_BASE), Elements::Functions(Cow::Borrowed(&idxs)));
+        }
+        let mut exports = ExportSection::new();
+        exports.export(abi::EFLAGS_EXPORT, ExportKind::Func, self.helper_func_index(Helper::Eflags));
+        module.section(&exports);
+        module.section(&elems);
+
+        let mut code = CodeSection::new();
+        let eflags = self.helper_func_index(Helper::Eflags);
+        for h in self.helpers.clone() {
+            let ef = if matches!(h, Helper::EvalCond64) { self.helper_func_index(Helper::Eflags64) } else { eflags };
+            code.function(&gen_helper(h, ef));
+        }
+        let mut residue = Vec::with_capacity(entries_list.len());
+        let mut traps = Vec::new();
+        for (idx, &entry) in entries_list.iter().enumerate() {
+            if idx % 10000 == 0 && idx > 0 { eprintln!("  streaming: {idx}/{} functions...", entries_list.len()); }
+            let f = lift_one(entry);
+            let (body, r, t) = self.gen_function_full(&f);
+            let start = code.byte_len() + leb_len(body.byte_len());
+            traps.extend(t.into_iter().map(|t| TrapSite { at: start as u32 + t.at, ..t }));
+            code.function(&body);
+            residue.push(r);
+        }
+        let count = (self.helpers.len() + entries_list.len()) as u32;
+        let entries_off = module.len() + 1 + leb_len(leb_len(count as usize) + code.byte_len()) + leb_len(count as usize);
+        module.section(&code);
+
+        let mut fnames = NameMap::new();
+        for (i, h) in self.helpers.iter().enumerate() {
+            fnames.append(self.num_func_imports() + i as u32, &format!("helper_{h:?}"));
+        }
+        for (i, &entry) in entries_list.iter().enumerate() {
+            let name = self.names.get(&entry).map(|n| format!("{n}@{entry:x}")).unwrap_or_else(|| format!("x86_{entry:x}"));
+            fnames.append(self.translated_func_index(i as u32), &name);
+        }
+        let mut names = NameSection::new();
+        names.functions(&fnames);
+        module.section(&names);
+
+        let mut map = Vec::with_capacity(4 + entries_list.len() * 8);
+        map.extend_from_slice(&(entries_list.len() as u32).to_le_bytes());
+        for &entry in entries_list {
+            if self.code64 { map.extend_from_slice(&entry.to_le_bytes()); }
+            else { map.extend_from_slice(&(entry as u32).to_le_bytes()); }
+        }
+        module.section(&CustomSection { name: Cow::Borrowed(if self.code64 { abi::FUNCS64_SECTION } else { abi::FUNCS_SECTION }), data: Cow::Owned(map) });
+        module.section(&CustomSection { name: Cow::Borrowed(abi::META_SECTION), data: Cow::Borrowed(meta_json.as_bytes()) });
+        module.section(&CustomSection { name: Cow::Borrowed(abi::RESIDUE_SECTION), data: Cow::Owned(serde_json::to_vec(&residue).unwrap()) });
+        if !traps.is_empty() {
+            let mut data = Vec::with_capacity(4 + traps.len() * 16);
+            data.extend_from_slice(&(traps.len() as u32).to_le_bytes());
+            for t in &traps {
+                let (operand, disp) = self.code.and_then(|c| mem_operand(c, t.eip)).map(|(o, d)| (abi::trap::OPERAND | o, d)).unwrap_or((0, 0));
+                let flags = operand | if t.write { abi::trap::WRITE } else { 0 };
+                data.extend_from_slice(&(entries_off as u32 + t.at).to_le_bytes());
+                data.extend_from_slice(&(t.eip as u32).to_le_bytes());
+                data.extend_from_slice(&flags.to_le_bytes());
+                data.extend_from_slice(&disp.to_le_bytes());
+            }
+            module.section(&CustomSection { name: Cow::Borrowed(abi::TRAPS_SECTION), data: Cow::Owned(data) });
+        }
+        module.finish()
+    }
+
     pub fn gen_function(&self, f: &Function) -> wasm_encoder::Function {
         self.gen_function_counted(f).0
     }
@@ -2217,7 +2345,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
         let mem = self.m.cfg.mem_checks;
         let addr = self.local_of[v as usize];
         let a = self.tmp_i32b;
-        self.emit(W::LocalGet(addr));
+        self.emit(W::LocalGet(addr)); if self.f.ty(v) == Ty::I64 { self.emit(W::I32WrapI64); }
         if off != 0 {
             self.emit(W::I32Const(off as i32));
             self.emit(W::I32Add);
@@ -2291,7 +2419,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                     Ty::V128 => self.emit(W::V128Const(c as i128)),
                 }
             }
-            Op::Copy(a) => self.get(*a),
+            Op::Copy(a) => { self.get(*a); if self.f.ty(*a) == Ty::I64 && ty == Some(Ty::I32) { self.emit(W::I32WrapI64); } }
             Op::Bin(op, a, b) => {
                 self.get(*a);
                 self.get(*b);
@@ -2392,7 +2520,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
                     && self.tmp_ma != UNASSIGNED
                     && inst.dst.is_some_and(|d| self.local_of[d as usize] == la)
                 {
-                    self.emit(W::LocalGet(la));
+                    self.emit(W::LocalGet(la)); if (self.f.ty(*addr) == Ty::I64) != self.mem64() { self.conv_ma(self.f.ty(*addr)); }
                     self.emit(W::LocalSet(self.tmp_ma));
                     la = self.tmp_ma;
                 }

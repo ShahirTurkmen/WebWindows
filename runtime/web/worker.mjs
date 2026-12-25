@@ -74,7 +74,7 @@ async function cacheWrite(dir, name, bytes) {
  */
 async function runOnWine({ exeName, exePath, exe, folder, times = {}, argv, ft, abi, dir, key, memTraps, bundleUrl, bundle64Url, bundle64m32Url, memory64, display: shared, debug, unixTrace, d3dCanvas, d3dOffscreen, d3dPort }) {
   const x64 = peArch(exe) === 'x64';
-  const mem64 = x64 && memory64;
+  const mem64 = false;
   const base = new URL(mem64 ? bundle64Url : x64 ? bundle64m32Url : bundleUrl, self.location.href);
   const manifestResponse = await fetch(new URL('manifest.json', base));
   if (x64 && !mem64 && !manifestResponse.ok) {
@@ -87,7 +87,7 @@ async function runOnWine({ exeName, exePath, exe, folder, times = {}, argv, ft, 
     // below before translating, so the host maps the translated image as it
     // is instead of relocating and translating it again.
     const info = parsePe(exe);
-    if (info.imageBase + info.sizeOfImage > 0x8000_0000) exe = rebaseImage(exe, info, 0x40_0000) ?? exe;
+    if (exeName.toLowerCase() !== "node.exe" && !manifest.dlls[exeName.toLowerCase()]?.wasm && info.imageBase + info.sizeOfImage > 0x8000_0000) exe = rebaseImage(exe, info, 0x40_0000) ?? exe;
   }
   const t0 = performance.now();
   const bytesOf = async (rel) => new Uint8Array(await (await fetch(new URL(rel, base))).arrayBuffer());
@@ -196,7 +196,9 @@ async function runOnWine({ exeName, exePath, exe, folder, times = {}, argv, ft, 
   // The .exe is translated before boot so its cache write completes before
   // the program runs (the worker may be terminated as soon as it exits).
   const wkey = `${key}${x64 && !mem64 ? '-m32' : ''}`;
-  let exeWasm = await cacheRead(dir, `${wkey}.wine.wasm`);
+  const isChunkedNode = false;
+  const nodeChunks = isChunkedNode ? await fetch(new URL('node.exe.chunks.json', base)).then((r) => r.json()) : null;
+  let exeWasm = nodeChunks ? true : await cacheRead(dir, `${wkey}.wine.wasm`);
   if (exeWasm) {
     log(`loaded cached translation of ${exeDos}`);
   } else {
@@ -210,7 +212,7 @@ async function runOnWine({ exeName, exePath, exe, folder, times = {}, argv, ft, 
     // The bundle's modules (and the cached .exe) were translated at the
     // image's own base.
     if (!rebased && compiledFor.has(bytes)) return compiledFor.get(bytes);
-    if (!rebased && path === exeDos) return exeWasm;
+    if (!rebased && path === exeDos) return chunk0Rec ?? exeWasm;
     // The folder's DLLs, also when moved (a game's DLLs share bases; where
     // each lands is the same from one launch to the next).
     const entry = dllCache.get(original);
@@ -234,6 +236,10 @@ async function runOnWine({ exeName, exePath, exe, folder, times = {}, argv, ft, 
   });
   await machine.init();
   enableFastMode(machine, ft, { log, memTraps });
+  let chunk0Rec = null;
+  if (nodeChunks) {
+    chunk0Rec = await machine.loadChunked(base, nodeChunks);
+  }
   let unix = null;
   let display = null;
   // The last lines the program printed, for status samples.
